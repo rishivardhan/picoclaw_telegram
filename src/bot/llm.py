@@ -1,9 +1,51 @@
 import asyncio
 import logging
 from typing import Optional
+import re
 import ollama
 
 logger = logging.getLogger(__name__)
+
+
+def clean_ollama_response(response: str) -> str:
+    """
+    Clean up unnecessary details from Ollama response.
+    Removes thinking blocks, metadata, and extra whitespace.
+    
+    Args:
+        response: The raw response from Ollama
+    
+    Returns:
+        Cleaned response text
+    """
+    if not response:
+        return response
+    
+    # Remove thinking/reasoning blocks (common in some models)
+    # Removes content between <think>...</think> or similar tags
+    response = re.sub(r'<think>.*?</think>', '', response, flags=re.DOTALL | re.IGNORECASE)
+    response = re.sub(r'\[thinking\].*?\[/thinking\]', '', response, flags=re.DOTALL | re.IGNORECASE)
+    
+    # Remove metadata patterns like "Model: ...", "Generated in: ..."
+    response = re.sub(r'^(Model|Generated|Duration|Tokens?):\s*.*$', '', response, flags=re.MULTILINE | re.IGNORECASE)
+    
+    # Remove common stats lines
+    response = re.sub(r'^(Timing|Stats?|Metadata).*$', '', response, flags=re.MULTILINE | re.IGNORECASE)
+    
+    # Clean up extra whitespace while preserving intentional formatting
+    lines = response.split('\n')
+    lines = [line.rstrip() for line in lines]  # Remove trailing whitespace
+    # Remove empty lines at the start and end, but preserve internal structure
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    while lines and not lines[-1].strip():
+        lines.pop()
+    response = '\n'.join(lines)
+    
+    # Remove multiple consecutive empty lines (reduce to single empty line)
+    response = re.sub(r'\n\n\n+', '\n\n', response)
+    
+    return response.strip()
 
 
 async def query_ollama(
@@ -28,7 +70,8 @@ async def query_ollama(
     
     try:
         # Create Ollama client with the specified host
-        client = ollama.Client(host=host)
+        # Ensure host is a string (in case it's an AnyUrl object)
+        client = ollama.Client(host=str(host))
         
         # Run the Ollama request in a thread pool to avoid blocking
         loop = asyncio.get_event_loop()
@@ -45,10 +88,30 @@ async def query_ollama(
         )
         
         # Extract the response text
-        if isinstance(response, dict) and 'response' in response:
-            return response['response'].strip()
+        # The ollama library returns a response object with multiple fields
+        # We only want the actual text response, not the metadata
+        response_text = None
+        
+        if isinstance(response, dict):
+            # Handle dict response
+            response_text = response.get('response', '')
+        elif hasattr(response, 'response'):
+            # Handle response object with response attribute
+            response_text = response.response
+        elif hasattr(response, '__dict__'):
+            # Try to get response from object attributes
+            response_text = getattr(response, 'response', str(response))
         else:
-            return str(response).strip()
+            response_text = str(response)
+        
+        if not response_text:
+            response_text = str(response)
+        
+        response_text = response_text.strip()
+        
+        # Clean up unnecessary details before returning
+        cleaned_response = clean_ollama_response(response_text)
+        return cleaned_response
     
     except asyncio.TimeoutError:
         logger.error(f"Ollama request timed out after {timeout_s} seconds")
