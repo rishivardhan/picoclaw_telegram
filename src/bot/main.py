@@ -56,13 +56,46 @@ async def claw_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if not context.args:
-        await update.message.reply_text("Usage: /claw <prompt>")
+        await update.message.reply_text("Usage: /claw [--dir <subdir>] <prompt>")
         return
 
-    prompt = ' '.join(context.args)
+    # Parse optional --dir parameter
+    args = context.args
+    target_dir = None
+    
+    if args[0] == "--dir" and len(args) > 1:
+        target_dir = args[1]
+        prompt = ' '.join(args[2:])
+    else:
+        prompt = ' '.join(args)
+    
+    if not prompt:
+        await update.message.reply_text("Usage: /claw [--dir <subdir>] <prompt>")
+        return
+    
     user_id = update.effective_user.id
-    current_dir = user_state.get_current_dir(user_id)
     cfg = get_config()
+    
+    # Determine which directory to use
+    if target_dir:
+        # Use provided directory
+        try:
+            # SECURITY: Sanitize and validate the target directory path
+            rel_path = sanitize_relative_path(target_dir)
+            cwd_for_picoclaw = resolve_within_workspace(cfg.picoclaw_workspace_dir, rel_path)
+        except ValueError as e:
+            await update.message.reply_text(f"Error: Invalid directory path - {str(e)[:100]}")
+            logger.warning(f"SECURITY: User {user_id} attempted invalid directory: {e}")
+            return
+    else:
+        # Use current directory from user state
+        current_dir = user_state.get_current_dir(user_id)
+        try:
+            cwd_for_picoclaw = resolve_within_workspace(cfg.picoclaw_workspace_dir, current_dir)
+        except ValueError as e:
+            await update.message.reply_text(f"Error: Invalid workspace path")
+            logger.warning(f"SECURITY: User {user_id} attempted invalid workspace access: {e}")
+            return
     
     # Use Ollama if enabled, otherwise fall back to PicoClaw
     if cfg.use_ollama:
@@ -74,20 +107,12 @@ async def claw_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             timeout_s=cfg.ollama_timeout_seconds
         )
     else:
-        # SECURITY: Verify workspace access before proceeding
-        try:
-            cwd = resolve_within_workspace(cfg.picoclaw_workspace_dir, current_dir)
-        except ValueError as e:
-            await update.message.reply_text(f"Error: Invalid workspace path")
-            logger.warning(f"SECURITY: User {user_id} attempted invalid workspace access: {e}")
-            return
-
-        wrapper = f"You are a coding agent operating inside the workspace directory: {cwd}. You may create/edit files only inside this workspace. Prefer creating files rather than pasting huge code blocks. After changes, briefly summarize what files were created/modified."
+        wrapper = f"You are a coding agent operating inside the workspace directory: {cwd_for_picoclaw}. You may create/edit files only inside this workspace. Prefer creating files rather than pasting huge code blocks. After changes, briefly summarize what files were created/modified."
         full_prompt = f"{wrapper}\n\n{prompt}"
 
         await update.message.reply_text("Running PicoClaw...")
 
-        result = await run_picoclaw(full_prompt, cwd, cfg.picoclaw_exe_path, cfg.picoclaw_timeout_seconds)
+        result = await run_picoclaw(full_prompt, cwd_for_picoclaw, cfg.picoclaw_exe_path, cfg.picoclaw_timeout_seconds)
 
         response = ""
         if result.stderr:
@@ -206,10 +231,15 @@ async def clawhelp_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     help_text = """
 ClawBot Commands:
 /claw <prompt> - Run PicoClaw with prompt in current directory
+/claw --dir <subdir> <prompt> - Run PicoClaw in specified subdirectory
 /clawcd <subdir> - Change to subdirectory (relative to workspace)
 /clawls - List files in current directory
 /clawcat <file> - Show file content
 /clawhelp - Show this help
+
+Examples:
+/claw write a hello world script
+/claw --dir src/utils create a helper function for parsing JSON
 
 Safety: All operations are restricted to the configured workspace.
 """
